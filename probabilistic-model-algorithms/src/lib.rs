@@ -9,6 +9,7 @@
 
 pub mod attractor;
 pub mod buffer;
+pub mod essential_states;
 pub mod mecs;
 pub mod nonstochastic_games;
 pub mod qualitative_reachability;
