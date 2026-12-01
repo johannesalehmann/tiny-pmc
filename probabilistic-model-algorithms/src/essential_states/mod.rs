@@ -1,25 +1,25 @@
 mod union_find;
 
-use crate::state_description::StateDescription;
 use probabilistic_models::StateIndex;
-use probabilistic_models::traits::{ReadAtomicPropositions, ReadStateSpace};
+use probabilistic_models::traits::ReadStateSpace;
 use typed_index_collections::To1;
 use union_find::UnionFind;
 
-pub fn essential_states<M: ReadStateSpace + ReadAtomicPropositions>(
+pub fn essential_states<M: ReadStateSpace, G: IntoIterator<Item = StateIndex<M::Ix>>>(
     model: &M,
-    goal: &StateDescription<M>,
-    s0_max: &To1<StateIndex<M::Ix>, bool>,
+    fixed_groups: impl IntoIterator<Item = G>,
 ) -> UnionFind<M::Ix> {
     let mut uf = UnionFind::new(model.states());
-    uf.merge_all(model.states().into_iter().filter(|&s| goal.is_set(s)));
-    uf.merge_all(s0_max.true_values());
+    let mut fixed = To1::with_entries(vec![false; model.states().len()]);
+    for group in fixed_groups {
+        uf.merge_all(group.into_iter().inspect(|&s| fixed[s] = true));
+    }
 
     let mut changed = true;
     while changed {
         changed = false;
         for state in model.states() {
-            if goal.is_set(state) || s0_max[state] || uf.find(state) != state {
+            if fixed[state] || uf.find(state) != state {
                 continue;
             }
             if let Some(dominator) = unique_successor_class(model, &mut uf, state) {
