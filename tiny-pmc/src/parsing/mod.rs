@@ -7,8 +7,10 @@ pub use prism::parse_prism_and_print_errors;
 mod inputs;
 pub use inputs::{InputError, Inputs};
 
-mod model_and_prop_args;
-pub use model_and_prop_args::{ModelAndPropArgs, PropertySource};
+mod input_classifier;
+pub use input_classifier::{
+    ClassificationError, Classifier, InputArg, ModelsAndProps, SlotIndex, UnrecognisedInput,
+};
 
 mod properties;
 pub use properties::{

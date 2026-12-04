@@ -1,12 +1,10 @@
-use super::model_and_prop_args::{ModelAndPropArgs, UnknownExtension};
-use crate::parsing::PropertySource;
+use super::input_classifier::{ClassificationError, Classifier, InputArg, ModelsAndProps};
 use crate::{ExplicitModel, ExplicitQueries, PrismModel, PrismQueries};
 use probabilistic_models::base_model::BaseModelEnum;
 use probabilistic_models::traits::ReadAtomicPropositionsMaybe;
 use probabilistic_models::typed_index_collections::NamedTo1;
 use probabilistic_properties::NamedQueries;
 use std::fmt::{Display, Formatter};
-use std::path::Path;
 
 pub enum Inputs {
     Prism {
@@ -21,15 +19,15 @@ pub enum Inputs {
 
 #[derive(Debug)]
 pub enum InputError {
-    UnknownExtension(UnknownExtension),
+    ClassificationError(ClassificationError),
     InputFileError { path: String, error: std::io::Error },
     NoModelFile,
     MultipleInputFiles(Vec<String>),
     ModelAndPropertyParsingError,
 }
-impl From<UnknownExtension> for InputError {
-    fn from(value: UnknownExtension) -> Self {
-        Self::UnknownExtension(value)
+impl From<ClassificationError> for InputError {
+    fn from(value: ClassificationError) -> Self {
+        Self::ClassificationError(value)
     }
 }
 
@@ -73,8 +71,8 @@ impl Display for InputError {
                 // This error is already printed when it is produced
                 Ok(())
             }
-            InputError::UnknownExtension(ex) => {
-                write!(f, "{ex}")
+            InputError::ClassificationError(err) => {
+                write!(f, "{err}")
             }
         }
     }
@@ -82,49 +80,57 @@ impl Display for InputError {
 
 impl Inputs {
     pub fn from_cli_args(args: &[String]) -> Result<Inputs, InputError> {
-        let args = ModelAndPropArgs::from_cli_args(&expand_dirs_and_dot_all(args)?)?;
-        Self::new(args)
+        let classifier = Classifier::with_models_and_props(|o| o);
+        Self::new(&classifier.classify_inputs(args)?)
     }
 
-    pub fn new(args: ModelAndPropArgs) -> Result<Inputs, InputError> {
-        if args.prism_files.is_empty() && args.umb_files.is_empty() {
+    pub fn new(args: &ModelsAndProps) -> Result<Inputs, InputError> {
+        let prism_files = &args.prism_files;
+        let umb_files = &args.umb_files;
+        if prism_files.is_empty() && umb_files.is_empty() {
             return Err(InputError::NoModelFile);
         }
-        if args.prism_files.len() + args.umb_files.len() > 1 {
-            let files = args
-                .prism_files
-                .into_iter()
-                .chain(args.umb_files.into_iter())
-                .collect::<Vec<_>>();
+        if prism_files.len() + umb_files.len() > 1 {
+            let files = prism_files
+                .iter()
+                .chain(umb_files)
+                .map(|f| f.as_file().unwrap().to_string())
+                .collect();
             return Err(InputError::MultipleInputFiles(files));
         }
 
         let property_strings: Vec<_> = args
-            .property_sources
-            .into_iter()
+            .properties
+            .iter()
             .map(|p| match p {
-                PropertySource::File(path) => read_input_file(&path),
-                PropertySource::String(val) => Ok(val),
+                InputArg::File(path) => read_input_file(path),
+                InputArg::Text(val) => Ok(val.clone()),
             })
             .collect::<Result<_, _>>()?;
+        let property_names: Vec<_> = args
+            .property_names
+            .iter()
+            .map(|n| n.as_text().unwrap().to_string())
+            .collect();
 
-        if let Some(prism_file) = args.prism_files.get(0) {
+        if let Some(prism_file) = prism_files.first() {
+            let prism_file = prism_file.as_file().unwrap();
             let source = read_input_file(prism_file)?;
             let parsed_model_and_objectives = crate::parsing::parse_prism_and_print_errors(
-                Some(&prism_file),
+                Some(prism_file),
                 &source,
                 &property_strings,
             );
             match parsed_model_and_objectives {
                 Some((model, queries)) => Ok(Inputs::Prism {
                     model,
-                    queries: Self::filter_queries(queries, args.property_names),
+                    queries: Self::filter_queries(queries, property_names),
                 }),
                 None => Err(InputError::ModelAndPropertyParsingError),
             }
         } else {
             // TODO: Proper error handling in this path
-            let umb_file = args.umb_files.get(0).unwrap();
+            let umb_file = umb_files[0].as_file().unwrap();
             let model = umb_parser::parse_umb(umb_file).unwrap();
 
             let Some(unprocessed_queries) = crate::parsing::parse_properties(&property_strings)
@@ -155,7 +161,7 @@ impl Inputs {
 
             Ok(Inputs::Explicit {
                 model,
-                queries: Self::filter_queries(queries, args.property_names),
+                queries: Self::filter_queries(queries, property_names),
             })
         }
     }
@@ -172,47 +178,6 @@ impl Inputs {
             queries.filtered_by_name(|n| names.iter().any(|name| name == n))
         }
     }
-}
-
-fn expand_dirs_and_dot_all(args: &[String]) -> Result<Vec<String>, InputError> {
-    let mut out = Vec::new();
-    for a in args {
-        let p = Path::new(a);
-        let (dir, stem) = if p.is_dir() {
-            (p, None)
-        } else if a.to_lowercase().ends_with(".all") {
-            let stem = Path::new(&a[..a.len() - 4]);
-            let dir = stem
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            (dir, stem.file_name())
-        } else {
-            out.push(a.clone());
-            continue;
-        };
-        let mut hits: Vec<_> = std::fs::read_dir(dir)
-            .with_path(a)?
-            .filter_map(|e| Some(e.ok()?.path()))
-            .filter(|f| f.is_file() && f.to_str().is_some_and(is_known_file))
-            .filter(|f| stem.is_none_or(|s| f.file_stem() == Some(s)))
-            .collect();
-        hits.sort();
-        if hits.is_empty() && stem.is_some() {
-            out.push(a.clone());
-        } else {
-            out.extend(hits.iter().map(|f| f.display().to_string()));
-        }
-    }
-    Ok(out)
-}
-
-fn is_known_file(path: &str) -> bool {
-    ModelAndPropArgs::from_cli_args(&[path.to_string()]).is_ok_and(|a| {
-        !a.prism_files.is_empty()
-            || !a.umb_files.is_empty()
-            || matches!(a.property_sources.first(), Some(PropertySource::File(_)))
-    })
 }
 
 fn read_input_file(path: &str) -> Result<String, InputError> {
