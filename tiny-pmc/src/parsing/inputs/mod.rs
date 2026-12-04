@@ -6,6 +6,7 @@ use probabilistic_models::traits::ReadAtomicPropositionsMaybe;
 use probabilistic_models::typed_index_collections::NamedTo1;
 use probabilistic_properties::NamedQueries;
 use std::fmt::{Display, Formatter};
+use std::path::Path;
 
 pub enum Inputs {
     Prism {
@@ -81,7 +82,7 @@ impl Display for InputError {
 
 impl Inputs {
     pub fn from_cli_args(args: &[String]) -> Result<Inputs, InputError> {
-        let args = ModelAndPropArgs::from_cli_args(args)?;
+        let args = ModelAndPropArgs::from_cli_args(&expand_dirs_and_dot_all(args)?)?;
         Self::new(args)
     }
 
@@ -171,6 +172,47 @@ impl Inputs {
             queries.filtered_by_name(|n| names.iter().any(|name| name == n))
         }
     }
+}
+
+fn expand_dirs_and_dot_all(args: &[String]) -> Result<Vec<String>, InputError> {
+    let mut out = Vec::new();
+    for a in args {
+        let p = Path::new(a);
+        let (dir, stem) = if p.is_dir() {
+            (p, None)
+        } else if a.to_lowercase().ends_with(".all") {
+            let stem = Path::new(&a[..a.len() - 4]);
+            let dir = stem
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            (dir, stem.file_name())
+        } else {
+            out.push(a.clone());
+            continue;
+        };
+        let mut hits: Vec<_> = std::fs::read_dir(dir)
+            .with_path(a)?
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|f| f.is_file() && f.to_str().is_some_and(is_known_file))
+            .filter(|f| stem.is_none_or(|s| f.file_stem() == Some(s)))
+            .collect();
+        hits.sort();
+        if hits.is_empty() && stem.is_some() {
+            out.push(a.clone());
+        } else {
+            out.extend(hits.iter().map(|f| f.display().to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn is_known_file(path: &str) -> bool {
+    ModelAndPropArgs::from_cli_args(&[path.to_string()]).is_ok_and(|a| {
+        !a.prism_files.is_empty()
+            || !a.umb_files.is_empty()
+            || matches!(a.property_sources.first(), Some(PropertySource::File(_)))
+    })
 }
 
 fn read_input_file(path: &str) -> Result<String, InputError> {
